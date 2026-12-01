@@ -1,11 +1,12 @@
 """
 回测引擎（1天持仓策略，动态卖出）：
-- 1d_close: T日模型预测→粗筛pred Top10候选→composite二次排序→取Top3（实际Top1全仓 [1,0,0]），T日尾盘买入
+- 1d_close: T日模型预测→粗筛pred Top5候选→composite二次排序→取Top3（实际Top1全仓 [1,0,0]），T日尾盘买入
 - 动态卖出：T+1开盘高开达分段阈值则开盘止盈（pred<1%→1.5%、pred≥1%→3%），否则盘中触及4%止盈，
   均未触及则收盘卖出；不止损（经完整回测验证，止损会切掉强势股的次日修复）
 - 每交易日调仓，扣交易成本0.35%/次；剔除T日涨停（尾盘封单买不进）与T日涨幅>9%（追高过滤）
-- 弱信号空仓：二次排序后Top1的pred < min_pred(1.0%) 当日空仓（提升夏普、大幅降低回撤）
-- 市场择时：沪深300低于20日均线5%以上空仓（极端熊市保护）
+- 弱信号空仓：二次排序后Top1的pred < min_pred(0.5%) 当日空仓
+- 炸板否决：已关闭（2026-11-24 720组完整联合网格证明在候选5/择时-0.08闸门下否决使总收益降约23%，BLOWOFF_VETO=False）
+- 市场择时：沪深300低于20日均线8%以上空仓（极端熊市保护）
 - composite二次排序：5基础因子(振幅/5日量比/跳空/5日位置/3日动量) + K线形态(上影线/光头阳)
   + 3因子(流通市值对数/10日量比/日内资金流)，均为rank累加，score越小越靠前
 - 计算累计收益、年化、夏普、最大回撤、胜率、年度收益，输出回测报告与净值曲线
@@ -53,6 +54,11 @@ TRADING_DAYS_PER_YEAR = 252
 DEFAULT_TRANSACTION_COST = 0.0035
 # 主板涨停阈值（10%，考虑四舍五入用9.5%）
 LIMIT_UP_THRESHOLD = 0.095
+# 市场择时：沪深300低于20日均线该幅度以上空仓（2026-11-24 网格 -5%→-8%，稳健四改之一）
+MARKET_TIMING_EMPTY = -0.08
+# 炸板否决开关：rerank 后 Top1 当日触板又炸板则空仓
+# 2026-11-24 720组完整联合网格：在候选5/择时-0.08闸门下否决使总收益降约23%（8%档439→336万亿），故关闭
+BLOWOFF_VETO = False
 
 
 def run_backtest(factor_data: pd.DataFrame, models: dict,
@@ -81,7 +87,8 @@ def run_backtest(factor_data: pd.DataFrame, models: dict,
                  index_5d_empty: float = None,
                  dynamic_tp: tuple = None,
                  empty_fallback: str = None,
-                 buy_predmax_only: bool = False) -> dict:
+                 buy_predmax_only: bool = False,
+                 blowoff_rerank_filter: bool = False) -> dict:
     """运行动态卖出回测（1d_close）
     take_profit: 高开止盈阈值（如0.02=高开2%开盘卖），None=无止盈
     stop_loss: 止损阈值（如-0.02=跌2%止损），None=不止损
@@ -182,7 +189,8 @@ def run_backtest(factor_data: pd.DataFrame, models: dict,
                                     index_5d_empty,
                                     dynamic_tp,
                                     empty_fallback,
-                                    buy_predmax_only)
+                                    buy_predmax_only,
+                                    blowoff_rerank_filter)
         results[h] = res
         _print_metrics(h, res["metrics"], take_profit, stop_loss)
 
@@ -213,7 +221,8 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
                           index_5d_empty: float = None,
                           dynamic_tp: tuple = None,
                           empty_fallback: str = None,
-                          buy_predmax_only: bool = False) -> dict:
+                          buy_predmax_only: bool = False,
+                          blowoff_rerank_filter: bool = False) -> dict:
     """单模式回测（1d_close 动态止盈+止损）
     take_profit: 高开止盈阈值（如0.02=高开2%开盘卖），None=无止盈
     stop_loss: 止损阈值（如-0.02=跌2%止损），None=不止损
@@ -294,8 +303,7 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
             logger.warning("未找到原始市值数据，跳过市值过滤")
             filter_min_mv = None
 
-    # 市场择时：沪深300低于20日均线5%以上空仓（仅极端熊市）
-    MARKET_TIMING_EMPTY = -0.05
+    # 市场择时：使用模块级 MARKET_TIMING_EMPTY（沪深300低于20日均线该幅度以上空仓，仅极端熊市）
     has_market_feature = "hs300_trend" in factor_data.columns
 
     equity = 1.0
@@ -305,6 +313,7 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
     empty_days = []  # 每个空仓日 {"date", "reason"}，保证每个交易日都有“开仓/空仓”交代
     skipped_empty = 0
     skipped_filter = 0
+    blowoff_filter_days = 0  # 实验：rerank前炸板过滤实际改变候选池的天数
 
     def _mark_empty(dt, reason):
         """记录一个空仓日：净值不变化（追加equity点），并登记空仓原因。"""
@@ -444,13 +453,30 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
             if len(day_data) < before:
                 logger.debug(f"  {rebal_date:%Y-%m-%d}: 上影线过滤剔除{before - len(day_data)}只")
 
+        # 炸板指纹：high 相对昨收触板(≥9.5%)但收盘未封住(<9.5%)，供 rerank 后 Top1 否决
+        if BLOWOFF_VETO and "ret_1d_raw" in day_data.columns:
+            _prev_close = day_data["close"] / (1 + day_data["ret_1d_raw"])
+            _high_pct = day_data["high"] / _prev_close - 1
+            day_data["_blowoff"] = ((_high_pct >= LIMIT_UP_THRESHOLD)
+                                    & (day_data["ret_1d_raw"] < LIMIT_UP_THRESHOLD))
+
         if len(day_data) < top_n:
             _mark_empty(rebal_date, "涨停/大阳线等过滤后可买标的不足TopN")
             continue
 
         # 二次排序：先选Top rerank_candidates 候选，再按规则重排
         if rerank_candidates is not None and rerank_method is not None:
-            candidates = day_data.nlargest(min(rerank_candidates, len(day_data)), "pred")
+            rerank_pool = day_data
+            # 实验开关：炸板股不放进二次排序，候选池只保留非炸板（再按pred取Top，非炸板股递补，而非空仓）
+            if blowoff_rerank_filter and "ret_1d_raw" in rerank_pool.columns:
+                _pc = rerank_pool["close"] / (1 + rerank_pool["ret_1d_raw"])
+                _hp = rerank_pool["high"] / _pc - 1
+                _is_bo = (_hp >= LIMIT_UP_THRESHOLD) & (rerank_pool["ret_1d_raw"] < LIMIT_UP_THRESHOLD)
+                _k = min(rerank_candidates, len(rerank_pool))
+                if bool(_is_bo.loc[rerank_pool.nlargest(_k, "pred").index].any()):
+                    blowoff_filter_days += 1  # 仅当原pred Top候选里确有炸板股、候选集真的改变才计数
+                rerank_pool = rerank_pool[~_is_bo]
+            candidates = rerank_pool.nlargest(min(rerank_candidates, len(rerank_pool)), "pred")
             if rerank_method == "amplitude_asc" and "amplitude_1d" in candidates.columns:
                 candidates = candidates.sort_values("amplitude_1d", ascending=True)
             elif rerank_method == "vol_ratio_asc" and "vol_ratio_5" in candidates.columns:
@@ -513,6 +539,12 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
 
         selected_codes = selected["code"].tolist()
         selected_preds = selected["pred"].tolist()
+
+        # 炸板否决：rerank 后 Top1 当日触板又炸板则空仓（先于 min_pred 判定，与分析口径一致）
+        if BLOWOFF_VETO and "_blowoff" in selected.columns and bool(selected["_blowoff"].iloc[0]):
+            _mark_empty(rebal_date, "炸板否决（Top1 当日触板又炸板）")
+            continue
+
         # 信号强度过滤：Top1预测收益率低于min_pred则空仓（弱信号胜率显著低，回测验证可提升夏普/降低回撤）
         # ---- 实验开关 buy_predmax_only：不看二次排序Top1，直接判定"过滤后全市场pred最高的可买入股票" ----
         # pred≥min_pred → 买入该股；否则空仓（默认False=生产行为不变）
@@ -707,6 +739,8 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
                 logger.debug(f"    空仓 {pd.Timestamp(ed['date']):%Y-%m-%d}  {ed['reason']}")
     if skipped_filter > 0:
         logger.info(f"当天大阳线过滤累计剔除: {skipped_filter}只候选股")
+    if blowoff_rerank_filter:
+        logger.info(f"rerank前炸板过滤：共 {blowoff_filter_days} 天候选池内含炸板股（非炸板股递补）")
 
     equity_df = pd.DataFrame(equity_points)
     if equity_df.empty:
@@ -716,6 +750,7 @@ def _backtest_single_mode(factor_data: pd.DataFrame, model, mode: str, top_n: in
     metrics = _calc_metrics(equity_df, trades, rebalance_dates, empty_days)
     # 添加仓位比例信息
     metrics["weights"] = weights
+    metrics["blowoff_filter_days"] = blowoff_filter_days
     trades_df = pd.DataFrame(trades)
     stock_trades_df = pd.DataFrame(stock_trades)
     empty_days_df = pd.DataFrame(empty_days)

@@ -63,12 +63,32 @@ NEW_STOCK_EXEMPT_ROWS = 60
 LAG_WARN = 3  # 非停牌末日滞后交易日历：3~6 警告
 LAG_HARD = 7  # >=7 硬错误
 FREEZE_RUN = 5  # 连续价格冻结天数
-PAGE_CAP = 2000  # 历史分页截断特征行数
+PAGE_CAP = 2000  # 历史分页截断特征行数（撞上后需联网复核首日，见 _page_cap_is_real）
 BATCH_MISSING = 50  # 单日 pct_chg 缺失票数达到该值判“批量缺失”
 JUMP_CROSS_TOL = 1.0  # 超板跳变 qfq 与 pct_chg 一致容差（百分点）
 SERIAL_MIN_DAYS = 2  # 强指纹票对累计天数达到该值判串行
 END_CONSENSUS = 0.95  # 全市场末日众数占比阈值
 REQUIRED_COLS = ["date", "open", "high", "low", "close", "volume", "amount", "turnover", "pct_chg"]
+
+
+def _page_cap_is_real(code: str, first_date, name: str):
+    """行数恰好撞分页上限时，用东财全量首日复核。
+
+    只对撞上限的极少数票发一次只读请求：
+      东财首日明显早于本地首日 → True（真截断，缺更早历史）
+      两边首日一致 → False（上市日即首日，行数只是巧合）
+      取不到数据 → None（无法复核，保留提示）
+    """
+    try:
+        from core.data_loader_em import fetch as _em_fetch
+        if name != "主板":
+            return None
+        em = _em_fetch(code, "19900101")
+        if em.empty:
+            return None
+        return bool(em["date"].min() < first_date - pd.Timedelta(days=5))
+    except Exception:
+        return None
 
 BOARDS = [
     {"name": "主板", "dir": ROOT / "data" / "raw",
@@ -94,6 +114,7 @@ def is_halt(vol):
 def scan_board(board):
     name, raw, kind, prefixes = board["name"], board["dir"], board["kind"], board["prefixes"]
     issues, jump_rows, frozen_rows, gap_rows, fp_parts, file_report = [], [], [], [], [], []
+    page_cap_ok = []
     pc_missing = []  # (date, code) pct_chg 非首日缺失
 
     def add_issue(code, kind_, detail):
@@ -259,7 +280,15 @@ def scan_board(board):
                     gap_rows.append({"板块": name, "code": code, "末日": end.strftime("%Y-%m-%d"),
                                      "滞后天数": lag, "判定": "更新滞后（非停牌）", "问题": "警告"})
         if n == PAGE_CAP:
-            add_issue(code, "行数疑似分页截断", f"行数恰好 {PAGE_CAP}（历史分页上限特征，需核对）")
+            _real = _page_cap_is_real(code, df["date"].min(), name)
+            _first = df["date"].min().strftime("%Y-%m-%d")
+            if _real is True:
+                add_issue(code, "行数疑似分页截断", f"行数恰好 {PAGE_CAP}，东财全量首日早于本地首日（缺更早历史）")
+            elif _real is False:
+                page_cap_ok.append({"板块": name, "code": code, "首日": _first,
+                                    "行数": PAGE_CAP, "复核": "东财首日一致=上市日，非截断"})
+            else:
+                add_issue(code, "行数疑似分页截断（未复核）", f"行数恰好 {PAGE_CAP}，首日 {_first}，网络不可用未比对")
 
         file_report.append({
             "板块": name, "code": code, "行数": n,
@@ -341,6 +370,7 @@ def scan_board(board):
         "jumps": pd.DataFrame(jump_rows),
         "frozen": pd.DataFrame(frozen_rows),
         "gaps": pd.DataFrame(gap_rows),
+        "page_cap": pd.DataFrame(page_cap_ok),
         "dups": pd.DataFrame(dup_rows),
         "serial": pd.DataFrame(serial_rows, columns=["板块", "股票A", "股票B", "OHLC+量相同天数"]),
         "batch": pd.DataFrame(batch_rows),
@@ -390,6 +420,9 @@ def main():
         if not r["gaps"].empty:
             print("  末日滞后/停牌/缺口明细:")
             print(r["gaps"].to_string(index=False))
+        if not r["page_cap"].empty:
+            print("  行数撞分页上限但复核为非截断（东财首日与本地一致）:")
+            print(r["page_cap"].to_string(index=False))
 
     out = OUT_DIR / "data_check_qc.xlsx"
     CAP = 1_000_000

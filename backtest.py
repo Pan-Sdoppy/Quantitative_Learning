@@ -3,11 +3,11 @@
 ============
 功能：
 1. 加载已训练的回测模型
-2. 基于训练文件的最新数据，在验证集上回测1天持仓动态卖出：
+2. 基于训练文件的最新数据，在验证集回测1天持仓动态卖出：
       - 1d_close: T日尾盘买，动态卖出（开盘止盈按pred分段1.5%/3%，盘中止盈4.0%，不止损，弱信号空仓）
 3. 二次排序选Top3、全仓买Top1（权重100/0/0），输出累计收益、年化、夏普、最大回撤、胜率、年度/月度收益等指标
 4. 每个交易日都有"开仓/空仓"交代：逐日打印空仓日及原因，年度/月度含开仓/空仓天数（0交易空仓月也列出）；保存交易明细、空仓日明细、净值曲线（覆盖保存）
-5. 已启用当天涨幅过滤：T日日涨幅>9.0%剔除涨停股（不设下限）
+5. 当天涨幅过滤：T日日涨幅>9.0%剔除（不设下限）；炸板否决已关闭（联合网格证明其降总收益）
 
 用法：
     python backtest.py
@@ -30,34 +30,27 @@ BACKTEST_TAG = "latest/backtest"  # 回测自动加载回测模型（训练到20
 TOP_N = 3
 HORIZONS = ["1d_close"]
 # 当天日涨幅区间过滤：T日日涨幅在(无下限, +9.0%)之外的剔除
-# 上限>9.0%剔除（11档扫描年化收益率最高：212.63%，优于6%的187.01%）
+# 2026-11-24 720组完整联合网格：9.0%/候选5/不否决 累计567.7万亿，优于8.0%档（交互效应，OFAT结论被推翻）
 # 不设下限（网格搜索最优：暴跌股次日反弹概率高，无下限收益最高）
-FILTER_TODAY_DAY_RET = 0.090  # T日日涨幅>9.0%剔除（11档扫描年化收益率最高）
+FILTER_TODAY_DAY_RET = 0.090  # T日日涨幅>9.0%剔除
 FILTER_TODAY_DAY_RET_MIN = None  # 不设下限（网格搜索最优：无下限收益最高）
-TAKE_PROFIT = float(os.environ.get("OPEN_TP", "0.020"))  # 开盘止盈（环境变量控制，默认2.0%）
+TAKE_PROFIT = float(os.environ.get("OPEN_TP", "0.015"))  # 固定开盘止盈1.5%（2026-11-24卖出网格：取消pred强弱分段，统一1.5%）
 STOP_LOSS = None  # 不止损（回测最优：-5%太紧会被洗盘甩出，不设止损收益最高）
 INTRADAY_TAKE_PROFIT = float(os.environ.get("INTRADAY_TP", "0.040"))  # 盘中最高价止盈（环境变量控制，默认4.0%）
-# 分段动态开盘止盈（按当日Top1 pred）：pred<1%用1.5%、pred≥1%用3%（回测+9.4%，2024/25/26三年一致）
-# tuple=(pred分界, 弱信号tp, 强信号tp)；启用后 TAKE_PROFIT 仅作回退基准
-# 环境变量DYNAMIC_TP格式："0.01,0.015,0.03"，设为"none"关闭动态止盈
-_dtp_env = os.environ.get("DYNAMIC_TP", "0.01,0.015,0.03")
-if _dtp_env.lower() == "none":
-    DYNAMIC_TP = None
-else:
-    _parts = _dtp_env.split(",")
-    DYNAMIC_TP = (float(_parts[0]), float(_parts[1]), float(_parts[2]))
-# 二次排序：模型粗筛Top10后，按综合规则重排选Top3。两部分：
+# 开盘止盈已改为固定1.5%（TAKE_PROFIT），不再按pred分段；run_backtest 传 dynamic_tp=None
+# 二次排序：模型粗筛Top5后，按综合规则重排选Top3。两部分：
 #   ① 基础5因子（权重见 RERANK_WEIGHTS，顺序 [振幅小, 5日量比小, 跳空高, 5日位置高, 3日动量高]）
 #   ② K线形态（上影线短/光头阳，权重常量在 backtest_engine）+ 规模/量能/资金流3因子（mv_log_yi/vol_ratio_10/mf_intraday，权重各1）
-# 完整回测：R2(min0.5) +2.768%/81.56% → 三因子(min1.0) +3.470%/89.57%，夏普12.95→14.98，回撤-25.1%→-15.2%
-RERANK_CANDIDATES = 10
+# 2026-11-24 全参数重扫：候选数 5 档累计 398.8 万亿，优于 10 的 301.4 万亿（稳健四改之一）
+RERANK_CANDIDATES = 5
 RERANK_METHOD = "composite"  # composite=5基础因子+K线形态+规模/量能/资金流综合rank排序
 # 权重顺序: [振幅小, 5日量比小, 跳空高, 5日位置高, 3日动量高]（仅5个基础因子，各因子均"越小越靠前"）
 RERANK_WEIGHTS = [2, 2, 1, 1, 1]  # 振幅2+5日量比2，其余各1（网格扫描1:1:1三因子最优点，权重不敏感）
 
-# 信号强度过滤：二次排序后Top1的pred<阈值则空仓（环境变量MIN_PRED控制，默认0.010）
-# 阈值扫描（2022起，全年度单调）：min1.0 → 844开仓天/+3.470%/胜率89.57%/夏普14.98/回撤-15.2%（用户选定，夏普最高档）
-MIN_PRED = float(os.environ.get("MIN_PRED", "0.010"))
+# 信号强度过滤：二次排序后Top1的pred<阈值则空仓（环境变量MIN_PRED控制，默认0.005）
+# 阈值网格（2022起，1177天全市场真实预测）：0.1~0.3%阈值不绑定；0.5%→1034开仓天/胜率82.21%/单次均收+2.87%，
+# 累计净值在0.5%档最高；1.0%→820开仓天/胜率89.27%/单次均收+3.49%（用户2026-11-20拍板：生产阈值改用0.5%）
+MIN_PRED = float(os.environ.get("MIN_PRED", "0.005"))
 
 
 def main():
@@ -66,7 +59,7 @@ def main():
     logger.info(f"配置: 每次买{TOP_N}只, 1天持仓动态卖出={HORIZONS}, 模型={BACKTEST_TAG}")
     logger.info(f"当天涨幅过滤: T日[无下限, {FILTER_TODAY_DAY_RET * 100:.1f}%]区间外剔除")
     logger.info(
-        f"开盘止盈(动态): pred<1%为1.5%、pred≥1%为3%；盘中止盈{INTRADAY_TAKE_PROFIT * 100:.1f}%，{'不止损' if STOP_LOSS is None else f'止损{STOP_LOSS * 100:.0f}%'}")
+        f"开盘止盈(固定): 1.5%；盘中止盈{INTRADAY_TAKE_PROFIT * 100:.1f}%，{'不止损' if STOP_LOSS is None else f'止损{STOP_LOSS * 100:.0f}%'}")
     logger.info(f"二次排序: Top{RERANK_CANDIDATES}候选→{RERANK_METHOD}综合排序→Top{TOP_N}")
 
     # ========== Step 1: 加载因子数据（基于训练文件的最新数据） ==========
@@ -166,7 +159,7 @@ def main():
         horizons=available_horizons,
         start_date=start_dt,
         end_date=None,
-        take_profit=TAKE_PROFIT,  # 开盘止盈基准（被dynamic_tp分段动态覆盖）
+        take_profit=TAKE_PROFIT,  # 固定开盘止盈1.5%
         stop_loss=STOP_LOSS,  # 不止损
         filter_today_day_ret=FILTER_TODAY_DAY_RET,  # T日日涨幅>9.0%剔除
         filter_today_day_ret_min=FILTER_TODAY_DAY_RET_MIN,  # 不设下限
@@ -174,8 +167,8 @@ def main():
         rerank_candidates=RERANK_CANDIDATES,
         rerank_method=RERANK_METHOD,
         rerank_weights=RERANK_WEIGHTS,
-        min_pred=MIN_PRED,  # 二次排序后Top1 pred<1.0%空仓
-        dynamic_tp=DYNAMIC_TP,  # 按pred分段动态开盘止盈
+        min_pred=MIN_PRED,  # 二次排序后Top1 pred<0.5%空仓
+        dynamic_tp=None,  # 固定开盘止盈，不启用pred分段
     )
 
     # ========== Step 4: 保存结果 ==========

@@ -16,9 +16,10 @@
 5. 模型覆盖保存，不产生垃圾文件
 
 用法：
-    python train.py              # 用本地存量数据训练（先回测守卫，通过后再训预测）
-    python train.py --update     # 先增量下载截止当前最新交易日的数据，再训练
+    python train.py               # 用本地存量数据训练（先回测守卫，通过后再训预测）
+    python train.py --update     # 先增量下载截 止当前最新交易日的数据 ，再训练
     python train.py --data-only  # 只增量更新日K/沪深300，不训练
+    python train.py --force      # 强制覆盖：跳过与旧基线的收益对比，候选回测模型直接转正并训练预测模型
 """
 import argparse
 import json
@@ -62,19 +63,19 @@ BT_TRAIN_END = "2021-12-30"
 BACKTEST_START = "2022-01-01"
 BACKTEST_FIRST_DAY = "2022-01-04"
 
-# 守卫回测参数：必须与 predict.py 完全一致（Top1全仓 + composite二次排序 + 动态止盈 + 弱信号空仓）
+# 守卫回测参数：必须与 backtest.py / predict.py 完全一致（Top1全仓 + composite二次排序 + 固定开盘止盈 + 弱信号空仓）
 # composite = 5基础因子[振幅2,5日量比2,跳空1,5日位置1,3日动量1] + K线形态(上影1/光头0.5)
 #             + 规模/量能/资金流3因子(流通市值/10日量比/日内资金流，各1，定义在 backtest_engine 常量)
-# min_pred=1.0%：2022-01起严格样本外全阈值扫描，1.0%夏普最高（14.99），兼顾交易次数与胜率
+# 2026-11-24 晚：涨幅上限9.0%、候选5、min_pred0.5%、固定开盘止盈1.5%；炸板否决关闭、择时-8%走引擎模块常量
 GUARD_BT_KW = dict(
     top_n=3,
-    take_profit=0.020, stop_loss=None,
+    take_profit=0.015, stop_loss=None,
     filter_today_day_ret=0.090, filter_today_day_ret_min=None,
     intraday_take_profit=0.040,
-    rerank_candidates=10, rerank_method="composite",
+    rerank_candidates=5, rerank_method="composite",
     rerank_weights=[2, 2, 1, 1, 1],
-    min_pred=0.010,
-    dynamic_tp=(0.01, 0.015, 0.03),
+    min_pred=0.005,
+    dynamic_tp=None,
 )
 
 
@@ -85,6 +86,9 @@ def parse_args():
     parser.add_argument("--data-only", action="store_true",
                         help="仅增量更新日K和沪深300数据到最新交易日，不计算因子、不训练模型；"
                              "之后手动训练时因子缓存会自动检测数据过期并重算")
+    parser.add_argument("--force", action="store_true",
+                        help="强制覆盖模式：跳过与现有基线的回测收益对比，候选回测模型直接转正覆盖"
+                             "models/latest/backtest/，并继续训练预测模型覆盖 models/latest/predict/")
     return parser.parse_args()
 
 
@@ -345,11 +349,12 @@ def _write_guard_meta():
         logger.warning(f"基线口径标记写入失败: {e}")
 
 
-def guard_backtest_model(factor_data, candidate_models, horizons):
+def guard_backtest_model(factor_data, candidate_models, horizons, force=False):
     """对候选回测模型跑回测，与现有基线比总收益。
 
     - 候选总收益 >= 基线（或无基线，首次训练）：转正（覆盖正式回测目录、保存回测结果），返回True
     - 候选总收益 < 基线：丢弃候选目录，保留原回测/预测模型，返回False（调用方据此不训练预测模型）
+    - force=True：跳过基线对比，无条件转正（用于用户明确要求强行覆盖旧模型的场景）
     判定只看总收益（收益率为最高准则），其余胜率/夏普/回撤仅打印参考。
     """
     h = horizons[0]
@@ -359,7 +364,8 @@ def guard_backtest_model(factor_data, candidate_models, horizons):
         shutil.rmtree(cand_dir, ignore_errors=True)
         return False
 
-    logger.info(f"  4a.1 候选回测模型跑回测（{BACKTEST_FIRST_DAY}起，严格样本外），与现有基线比总收益...")
+    logger.info(f"  4a.1 候选回测模型跑回测（{BACKTEST_FIRST_DAY}起，严格样本外），"
+                f"{'强制覆盖模式：跳过基线对比' if force else '与现有基线比总收益'}...")
     new_results = run_backtest(
         factor_data=factor_data, models=candidate_models,
         horizons=horizons, start_date=BACKTEST_START, end_date=None,
@@ -367,29 +373,37 @@ def guard_backtest_model(factor_data, candidate_models, horizons):
     )
     nm = new_results[h]["metrics"]
     new_ret = nm["total_return"]
-    base = _load_baseline_metrics(h)
 
     cand_dir = MODEL_DIR / BACKTEST_CANDIDATE_TAG
     tgt_dir = MODEL_DIR / BACKTEST_TAG
 
-    if base is None:
+    if force:
         promoted = True
-        logger.info("未找到现有回测基线（首次训练或口径变更），候选回测模型直接采纳")
-    else:
-        base_ret = base["total_return"]
         logger.info("=" * 70)
-        logger.info(f"基线回测：总收益 {base_ret * 100:.1f}%，胜率 {base['win_rate'] * 100:.2f}%，"
-                    f"夏普 {base['sharpe']}，最大回撤 {base['max_drawdown'] * 100:.1f}%")
+        logger.info(f"--force 强制覆盖：跳过基线收益对比，候选回测模型无条件转正")
         logger.info(f"候选回测：总收益 {new_ret * 100:.1f}%，胜率 {nm['win_rate'] * 100:.2f}%，"
-                    f"夏普 {nm['sharpe']}，最大回撤 {nm['max_drawdown'] * 100:.1f}%")
-        promoted = new_ret >= base_ret
-        if promoted:
-            logger.info(f"候选总收益不劣于基线（{new_ret * 100:.1f}% ≥ {base_ret * 100:.1f}%），通过守卫")
+                    f"夏普 {nm['sharpe']}，最大回撤 {nm['max_drawdown'] * 100:.1f}%（仅记录，不参与判定）")
+        logger.info("=" * 70)
+    else:
+        base = _load_baseline_metrics(h)
+        if base is None:
+            promoted = True
+            logger.info("未找到现有回测基线（首次训练或口径变更），候选回测模型直接采纳")
         else:
-            logger.error("=" * 70)
-            logger.error(f"候选回测总收益 {new_ret * 100:.1f}% 低于基线 {base_ret * 100:.1f}%，未优于原模型。")
-            logger.error("已丢弃候选回测模型，原回测模型与预测模型保持不变，本次不再训练预测模型。")
-            logger.error("=" * 70)
+            base_ret = base["total_return"]
+            logger.info("=" * 70)
+            logger.info(f"基线回测：总收益 {base_ret * 100:.1f}%，胜率 {base['win_rate'] * 100:.2f}%，"
+                        f"夏普 {base['sharpe']}，最大回撤 {base['max_drawdown'] * 100:.1f}%")
+            logger.info(f"候选回测：总收益 {new_ret * 100:.1f}%，胜率 {nm['win_rate'] * 100:.2f}%，"
+                        f"夏普 {nm['sharpe']}，最大回撤 {nm['max_drawdown'] * 100:.1f}%")
+            promoted = new_ret >= base_ret
+            if promoted:
+                logger.info(f"候选总收益不劣于基线（{new_ret * 100:.1f}% ≥ {base_ret * 100:.1f}%），通过守卫")
+            else:
+                logger.error("=" * 70)
+                logger.error(f"候选回测总收益 {new_ret * 100:.1f}% 低于基线 {base_ret * 100:.1f}%，未优于原模型。")
+                logger.error("已丢弃候选回测模型，原回测模型与预测模型保持不变，本次不再训练预测模型。")
+                logger.error("=" * 70)
 
     if promoted:
         # 转正：候选目录文件覆盖正式回测目录（文件名固定，逐一覆盖），再清理候选目录
@@ -413,7 +427,7 @@ def main():
     logger.info("=" * 70)
     logger.info("A股量化模型训练开始")
     logger.info(
-        f"参数: update={args.update}, data_only={args.data_only}, "
+        f"参数: update={args.update}, data_only={args.data_only}, force={args.force}, "
         f"start={START_DATE}, horizons={HORIZONS_DEFAULT}")
 
     # GPU检测
@@ -491,11 +505,17 @@ def main():
                     if meta:
                         data_latest = max(meta.values())
                 if data_latest and cached_date >= pd.Timestamp(data_latest):
-                    logger.info(f"因子缓存可用（最新日期 {cached_date:%Y-%m-%d}，口径cutoff={cache_cutoff}），直接复用")
-                    factor_data = cached
-                    with open(factor_cols_path, "r", encoding="utf-8") as f:
-                        factor_cols = json.load(f)
-                    logger.info(f"从缓存加载factor_cols: {len(factor_cols)}个因子")
+                    # 日期够新还不够：raw 若被就地修复过（除权缺口缩放、串行污染重拉），
+                    # 缓存内容就与 raw 不一致，必须重算，不能只看末日
+                    raw_newer = max((p.stat().st_mtime for p in RAW_DIR.glob("*.parquet")), default=0)
+                    if raw_newer > factor_path.stat().st_mtime + 60:
+                        logger.info("raw 数据在因子缓存生成后被修改过，重新计算")
+                    else:
+                        logger.info(f"因子缓存可用（最新日期 {cached_date:%Y-%m-%d}，口径cutoff={cache_cutoff}），直接复用")
+                        factor_data = cached
+                        with open(factor_cols_path, "r", encoding="utf-8") as f:
+                            factor_cols = json.load(f)
+                        logger.info(f"从缓存加载factor_cols: {len(factor_cols)}个因子")
                 else:
                     logger.info("因子缓存过期，重新计算")
         except Exception as e:
@@ -530,6 +550,8 @@ def main():
     logger.info("  4a. 回测模型（严格无泄露，训练 2016-2021，回测 2022-01-04 起）：")
     logger.info(f"      阶段1 早停：训练 <= {STAGE1_TRAIN_END}，验证 2021 全年（至 {STAGE1_VAL_END}），定迭代轮数")
     logger.info(f"      阶段2 refit：固定轮数，用 <= {BT_TRAIN_END} 全量样本重训（模型最晚见到 2021-12-31 价格）")
+    if args.force:
+        logger.info("      --force 强制覆盖模式：回测跑完后不与基线比收益，候选模型无条件转正")
 
     # 阶段1：2016-2020 训练 + 2021 全年验证（验证集严格止于 2021-12-30，标签最晚 2021-12-31 实现）
     stage1_models = train_models_with_split(
@@ -571,7 +593,8 @@ def main():
             logger.warning(f"候选回测checkpoint补写回测起点失败: {e}")
 
     # 收益守卫：候选回测（2022-01-04起）总收益不劣于同口径基线才转正；否则丢弃、终止本次训练
-    if not guard_backtest_model(factor_data, bt_models, HORIZONS_DEFAULT):
+    # --force 时跳过对比，无条件转正并继续训练预测模型
+    if not guard_backtest_model(factor_data, bt_models, HORIZONS_DEFAULT, force=args.force):
         logger.info("本次训练结束：新回测模型未优于基线，已保留原回测模型与原预测模型，不做任何覆盖。")
         return
 

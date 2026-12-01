@@ -6,9 +6,9 @@
 2. 计算最新因子
 3. 加载已训练的预测模型，对全市场股票预测
 4. 模型预测次日收益率 pred（标签口径：T日尾盘买、T+1动态卖，训练标签用开盘0.5%/盘中4.5%以聚焦选股）
-5. 先按 pred 粗筛 Top10，再做 composite 二次排序（5基础因子+K线形态+规模/量能/资金流，与回测引擎逐因子同口径）选 Top3
-6. 二次排序后 Top1 的 pred<MIN_PRED(1.0%) 提示空仓；并打印 T+1 兑现提示（开盘止盈按 pred 分段 1.5%/3%，盘中 4%，不止损）
-7. 打印本次预测基于的数据时间范围（综合排序 Top10 打印列：排名/代码/名称/收盘价/当天涨幅/pred/所属板块）
+5. 先按 pred 粗筛 Top5，再做 composite 二次排序（5基础因子+K线形态+规模/量能/资金流，与回测引擎逐因子同口径）选 Top1
+6. 二次排序后 Top1 pred<MIN_PRED(0.5%) 提示空仓（炸板否决已关闭）；并打印 T+1 兑现提示（固定开盘止盈 1.5%，盘中 4%，不止损）
+7. 打印本次预测基于的数据时间范围；综合排序展示 Top10：前5名为 composite 二次排序结果，第6-10名为按 pred 顺序的可买入补充（打印列：排名/代码/名称/收盘价/当天涨幅/pred/所属板块）
 
 用法：
     python predict.py
@@ -25,11 +25,13 @@ from core.backtest_engine import (
     KLINE_SHADOW_W, KLINE_KFLAG_W,
     RERANK_MV_W, RERANK_VOL10_W, RERANK_MF_W,
     VWAP_RERANK_W,
+    MARKET_TIMING_EMPTY, BLOWOFF_VETO,
+    LIMIT_UP_THRESHOLD,
 )
 from core.data_loader import load_all_data, get_stock_list, get_stock_industry
 from core.factors import compute_factors
 from core.model import EnsembleModel, compute_confidence
-from core.utils import RESULT_DIR, MODEL_DIR, get_logger
+from core.utils import MODEL_DIR, get_logger
 
 warnings.filterwarnings("ignore")
 logger = get_logger("predict")
@@ -38,12 +40,14 @@ PREDICT_TAG = "latest/predict"  # 预测自动加载预测模型（100%全量数
 TOP_N = 5000
 HORIZONS = ["1d_close"]
 MIN_STOCKS_PER_DAY = 1000  # 最新交易日最少股票数，避免盘中数据不完整
-MIN_PRED = 0.010  # 信号强度过滤：综合排序Top1预测次日收益<1.0%提示空仓（与 backtest_engine/train 守卫一致，2022起夏普最高阈值）
-# 分段动态开盘止盈（与backtest.py一致）：pred<1%开盘止盈1.5%、pred≥1%开盘止盈3%，盘中止盈4%
-DYN_TP_BOUNDARY = 0.01
-DYN_TP_LOW = 0.015
-DYN_TP_HIGH = 0.03
+MIN_PRED = 0.005  # 信号强度过滤：综合排序Top1预测次日收益<0.5%提示空仓（与 backtest.py 同口径，2026-11-20阈值网格后用户拍板改用0.5%）
+# 固定开盘止盈（与backtest.py一致）：开盘统一1.5%止盈，盘中止盈4%（2026-11-24卖出网格取消pred分段）
+OPEN_TP = 0.015
 INTRADAY_TP = 0.04
+# 综合排序展示：前 RERANK_CANDIDATES 只走 composite 二次排序（实盘买入口径不变），
+# 其余按 pred 顺序补可买入股，合计展示 DISPLAY_TOP_N 只（仅展示，不改变选股/买入）
+RERANK_CANDIDATES = 5
+DISPLAY_TOP_N = 10
 
 
 def _disp_width(s: str) -> int:
@@ -273,7 +277,7 @@ def build_market_advice(latest_factor_data: pd.DataFrame) -> str:
     try:
         trend = float(latest_factor_data[trend_col].iloc[-1])
         pct = trend * 100
-        if trend < -0.05:
+        if trend < MARKET_TIMING_EMPTY:
             return f"⚠️ 空仓避险：沪深300低于20日均线{pct:.1f}%（极端熊市，建议空仓）"
         elif trend < -0.02:
             return f"⚠️ 谨慎操作：沪深300低于20日均线{pct:.1f}%（弱势，降低仓位）"
@@ -392,7 +396,7 @@ def main(pred_=["排名", "股票代码", "股票名称", "收盘价", "当天�
         except Exception as e:
             logger.error(f"模型加载失败 ({h}): {e}")
     if not models:
-        logger.error("没有可用模型，请先运行 python train.py")
+        logger.error("没有可用模型，请先运行 python tr  ain.py")
         return
 
     # 强制使用模型训练时的因子列表，避免实时去冗余导致特征数不匹配
@@ -519,13 +523,19 @@ def main(pred_=["排名", "股票代码", "股票名称", "收盘价", "当天�
     print_table(display.head(4000))  # 终端只打印前50，完整结果存CSV
     print("=" * 100)
 
-    # ========== 综合排序Top10（模型粗筛Top10→composite二次排序，口径与 backtest_engine 完全一致） ==========
+    # ========== 综合排序Top5（模型粗筛Top5→composite二次排序，口径与 backtest_engine 完全一致） ==========
     try:
         buyable = result[~result["is_limit_up"]].copy()
-        buyable = buyable[buyable["latest_pct_chg"] <= 0.090]  # 涨幅过滤：无下限，上限9.0%（11档扫描年化收益率最高，与回测一致）
+        buyable = buyable[buyable["latest_pct_chg"] <= 0.090]  # 涨幅过滤：无下限，上限9.0%（2026-11-24 720组联合网格最优档）
+        # 炸板指纹：high 相对昨收触板(≥9.5%)但收盘未封住(<9.5%)，与回测引擎同一口径
+        if BLOWOFF_VETO:
+            _prev_close = buyable["close"] / (1 + buyable["latest_pct_chg"])
+            _high_pct = buyable["high"] / _prev_close - 1
+            buyable["_blowoff"] = ((_high_pct >= LIMIT_UP_THRESHOLD)
+                                   & (buyable["latest_pct_chg"] < LIMIT_UP_THRESHOLD))
         pred_col = f"pred_ret_{available_horizons[0]}"
-        # 粗筛：按 pred 选 Top10 候选（与回测 nlargest(pred) 口径一致；置信度是pred的单调映射，集合相同）
-        candidates = buyable.nlargest(10, pred_col).copy()
+        # 粗筛：按 pred 选 Top RERANK_CANDIDATES 候选（与回测 nlargest(pred) 口径一致；置信度是pred的单调映射，集合相同）
+        candidates = buyable.nlargest(RERANK_CANDIDATES, pred_col).copy()
         candidates["pred"] = candidates[pred_col]
         # composite 打分，与 backtest_engine._backtest_single_mode 逐因子对齐（score 越小越靠前）
         # 基础5因子：[振幅2, 5日量比2, 跳空1, 5日位置1, 3日动量1]
@@ -569,86 +579,44 @@ def main(pred_=["排名", "股票代码", "股票名称", "收盘价", "当天�
         candidates["综合排序分"] = score
         candidates = candidates.sort_values("综合排序分")
         rerank_desc = "composite二次排序（5基础因子+K线形态+规模/量能/资金流+vwap贴近度）"
-        rerank_display = candidates[["code", "name", "close", "latest_pct_chg", "pred", "industry"]].copy()
-        rerank_display.insert(0, "排名", range(1, len(rerank_display) + 1))
-        rerank_display.columns = pred_
-        rerank_display["收盘价"] = rerank_display["收盘价"].round(2)
-        rerank_display["当天涨幅"] = (rerank_display["当天涨幅"] * 100).round(2).astype(str) + "%"
-        rerank_display["pred"] = rerank_display["pred"].map(lambda x: f"{x:.4f}")  # 统一4位小数对齐
+        base_cols = ["code", "name", "close", "latest_pct_chg", "pred", "industry"]
+        rerank_display = candidates[base_cols].copy()
+
+        # 补充观察名单：剔除已进 composite 的候选，按 pred 取后续可买入股（不参与composite，仅按pred排序展示）
+        n_extra = max(0, DISPLAY_TOP_N - RERANK_CANDIDATES)
+        extra = buyable[~buyable["code"].isin(candidates["code"])].nlargest(n_extra, pred_col).copy()
+        extra["pred"] = extra[pred_col]
+        extra_display = extra[base_cols].copy()
+
+        combined = pd.concat([rerank_display, extra_display], ignore_index=True)
+        combined.insert(0, "排名", range(1, len(combined) + 1))
+        combined.columns = pred_
+        combined["收盘价"] = combined["收盘价"].round(2)
+        combined["当天涨幅"] = (combined["当天涨幅"] * 100).round(2).astype(str) + "%"
+        combined["pred"] = combined["pred"].map(lambda x: f"{x:.4f}")  # 统一4位小数对齐
         print()
         print("=" * 100)
-        print(f"综合排序Top10（模型粗筛Top10→{rerank_desc}）")
+        print(f"综合排序Top{DISPLAY_TOP_N}（前{RERANK_CANDIDATES}名：模型粗筛→{rerank_desc}）")
         print("=" * 100)
-        print_table(rerank_display)
+        print_table(combined)
+        print(f"  注：第1-{RERANK_CANDIDATES}名为 composite 二次排序结果（实盘买入口径）；"
+              f"第{RERANK_CANDIDATES + 1}-{DISPLAY_TOP_N}名为按 pred 顺序的可买入补充，未参与二次排序。")
         top1_pred = float(candidates["pred"].iloc[0])
-        if top1_pred < MIN_PRED:
+        top1_blowoff = BLOWOFF_VETO and bool(candidates["_blowoff"].iloc[0])
+        if top1_blowoff:
+            print(
+                "  [炸板否决-建议空仓] 综合排序Top1当日触板又炸板（high触板≥9.5%但收盘未封住），历史炸板日多为大亏，当日不买入")
+        elif top1_pred < MIN_PRED:
             print(
                 f"  [弱信号-建议空仓] 综合排序Top1预测次日收益仅 {top1_pred * 100:.2f}%(<{MIN_PRED * 100:.1f}%)，历史弱信号胜率约58%，当日不买入")
         else:
             print(
                 f"  [信号有效-可买入] 综合排序Top1预测次日收益 {top1_pred * 100:.2f}%(>={MIN_PRED * 100:.1f}%)，可尾盘买入")
-            _tp = DYN_TP_LOW if top1_pred < DYN_TP_BOUNDARY else DYN_TP_HIGH
             print(
-                f"  [次日卖出] 开盘止盈{_tp * 100:.1f}%(pred{"<" if top1_pred < DYN_TP_BOUNDARY else "≥"}1%)，盘中止盈{INTRADAY_TP * 100:.0f}%，均未触及则收盘卖出，不止损")
+                f"  [次日卖出] 开盘止盈{OPEN_TP * 100:.1f}%，盘中止盈{INTRADAY_TP * 100:.0f}%，均未触及则收盘卖出，不止损")
         print("=" * 100)
     except Exception as e:
         logger.warning(f"综合排序打印失败（已跳过）: {e}")
-
-    # 保存完整预测结果到Excel（单文件多sheet，每天一个sheet，同日重跑覆盖旧数据）
-    # 盘中模式跳过Excel更新；任何异常只警告不中断
-    if not use_intraday:
-        try:
-            from openpyxl.styles import Font
-            from openpyxl.utils import get_column_letter
-            excel_path = RESULT_DIR / PREDICT_TAG / "predictions.xlsx"
-            excel_path.parent.mkdir(parents=True, exist_ok=True)
-            sheet_name = latest_date.strftime("%Y-%m-%d")
-
-            excel_cols = ["code", "name", "close", "latest_pct_chg", "limit_status",
-                          f"pred_ret_{available_horizons[0]}", "industry",
-                          f"confidence_{available_horizons[0]}"]
-            excel_df = result[excel_cols].copy()
-            excel_df.insert(0, "排名", range(1, len(excel_df) + 1))
-            excel_df.columns = ["排名", "股票代码", "股票名称", "收盘价", "当天涨幅", "状态", "pred", "所属板块",
-                                "动态卖出置信度"]
-            excel_df["收盘价"] = excel_df["收盘价"].round(2)
-            excel_df["当天涨幅"] = (excel_df["当天涨幅"] * 100).round(2).map(lambda x: f"{x:.2f}%")
-            excel_df["pred"] = excel_df["pred"].round(4)  # pred=预测次日收益率，4位小数
-
-            file_exists = excel_path.exists()
-            excel_mode = "a" if file_exists else "w"
-            with pd.ExcelWriter(excel_path, engine="openpyxl", mode=excel_mode,
-                                if_sheet_exists="replace" if file_exists else None) as writer:
-                excel_df.to_excel(writer, sheet_name=sheet_name, index=False)
-                ws = writer.sheets[sheet_name]
-                for row in ws.iter_rows():
-                    for cell in row:
-                        cell.font = Font(name="微软雅黑", size=11)
-                # 收盘价列（第4列）强制两位小数显示
-                for cell in ws["D"]:
-                    if cell.row > 1 and cell.value is not None:
-                        cell.number_format = "0.00"
-                for cell in ws["G"]:
-                    if cell.row > 1 and cell.value is not None:
-                        cell.number_format = "0.0000"
-                for col_idx, col in enumerate(ws.columns, 1):
-                    max_len = 0
-                    for cell in col:
-                        if cell.value is not None:
-                            # D列(收盘价)按两位小数显示格式计算宽度
-                            if col_idx == 4 and cell.row > 1:
-                                v = f"{cell.value:.2f}"
-                            elif col_idx == 7 and cell.row > 1:
-                                v = f"{cell.value:.4f}"
-                            else:
-                                v = str(cell.value)
-                            w = sum(2 if ord(ch) > 127 else 1 for ch in v)
-                            if w > max_len:
-                                max_len = w
-                    ws.column_dimensions[get_column_letter(col_idx)].width = max_len + 2
-            logger.info(f"预测结果已保存: {excel_path} [sheet={sheet_name}, {len(excel_df)}行]")
-        except Exception as e:
-            logger.warning(f"Excel保存失败（已跳过）: {e}")
 
     # 市场操作建议
     if market_advice:

@@ -59,16 +59,20 @@ def load_limit_up_data():
         on=['date', 'code'], how='left'
     )
 
-    # 4. 筛选涨停板：pct_chg >= 9.5%
+    # 4. 涨停专属因子必须在完整逐日历史（含非涨停日）上计算，
+    #    否则连板无法重置、滚动窗口按涨停事件而非自然日
+    logger.info("在全市场完整历史上添加涨停板专属因子...")
+    df = add_limit_up_features(df)
+
+    # 5. 筛选涨停板：pct_chg >= 9.5%
     df = df[df['pct_chg'] >= LIMIT_UP_PCT].copy()
     logger.info(f"涨停板样本（pct_chg>={LIMIT_UP_PCT}%）: {len(df)} 行")
 
-    # 5. 剔除极端异常标签
+    # 6. 剔除极端异常标签
     df = df[df['next_high_ret'].abs() < 30].copy()
 
-    # 6. 剔除次新股（上市不足60天）
+    # 7. 剔除次新股（上市不足60天）
     df = df.sort_values(['code', 'date']).reset_index(drop=True)
-    list_days = df.groupby('code').cumcount()
     # 这里 cumcount 是在涨停板样本里的序号，不是上市天数
     # 简化：直接用 data 行数判断（如果某只票涨停板样本 < 60 天，说明是次新股）
     code_counts = df.groupby('code').size()
@@ -77,10 +81,6 @@ def load_limit_up_data():
 
     logger.info(f"最终涨停板样本: {len(df)} 行, {df['code'].nunique()} 只股票, "
                 f"日期 {df['date'].min().date()} ~ {df['date'].max().date()}")
-
-    # 7. 添加涨停板专属因子
-    logger.info("添加涨停板专属因子...")
-    df = add_limit_up_features(df)
 
     return df
 
@@ -97,3 +97,54 @@ def get_feature_cols(df):
     limit_up_features = get_limit_up_feature_cols(df)
     all_features = list(set(base_features + limit_up_features))
     return all_features
+
+
+def load_latest_factor_data():
+    """全市场重算因子（含最新交易日），用于盘后预测。
+
+    根因：factor_data.parquet 缓存可能滞后于最新交易日，且横截面标准化、
+    极端值截断与 rank 因子必须全市场同日样本齐备，无法对单票构造。
+    口径与根项目 predict.py 完全一致：load_all_data → compute_factors(skip_redundancy=True)，
+    再从 raw 补 pct_chg（涨停判定与训练口径一致）。
+
+    Returns:
+        DataFrame: 全市场因子（含最新交易日），含 pct_chg 列
+    """
+    import importlib
+    import sys
+
+    # 根 core 与本项目 core 同名，用别名包加载，避免覆盖 limit_up 自己的 core
+    pkg_name = "root_core"
+    if pkg_name not in sys.modules:
+        import importlib.util
+        root_dir = PROJECT_ROOT.parent
+        core_dir = root_dir / "core"
+        spec = importlib.util.spec_from_file_location(
+            pkg_name, core_dir / "__init__.py",
+            submodule_search_locations=[str(core_dir)])
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = pkg
+        spec.loader.exec_module(pkg)
+
+    root_factors = importlib.import_module("root_core.factors")
+    root_data_loader = importlib.import_module("root_core.data_loader")
+
+    logger.info("全市场加载 raw 数据并重算因子（含最新交易日）...")
+    all_data = root_data_loader.load_all_data()
+    factor_df, _ = root_factors.compute_factors(all_data, skip_redundancy=True)
+
+    # 补 pct_chg（训练时涨停判定用 pct_chg>=9.5，不能用 ret_1d_raw 替代）
+    logger.info("从 raw 补 pct_chg...")
+    pc_parts = []
+    for f in sorted(RAW_DIR.glob("*.parquet")):
+        if f.name.startswith("_"):
+            continue
+        r = pd.read_parquet(f, columns=["date", "pct_chg"])
+        r["code"] = f.stem
+        pc_parts.append(r)
+    pc = pd.concat(pc_parts, ignore_index=True)
+    pc["date"] = pd.to_datetime(pc["date"])
+    factor_df = factor_df.merge(pc, on=["date", "code"], how="left")
+
+    logger.info(f"最新因子数据: {len(factor_df)} 行, 最新日期 {factor_df['date'].max().date()}")
+    return factor_df

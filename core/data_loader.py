@@ -58,6 +58,9 @@ def _bs_login(max_retries: int = 8, wait_sec: int = 8):
             return bs
         msg = getattr(lg, "error_msg", "未知错误")
         logger.warning(f"baostock 登录失败(第{attempt}/{max_retries}次): {msg}，{wait_sec}s后重试")
+        # 黑名单是账号/IP 级封禁，重试无意义，直接上报由调用方切备用通道
+        if "黑名单" in msg:
+            break
         # 失败后 socket 可能处于坏状态（WinError 10057），先清理再重试
         try:
             bs.logout()
@@ -419,9 +422,41 @@ def update_data(start_date: str = START_DATE, force_full: bool = False,
     """增量更新全市场数据（baostock，单线程，稳定快速不依赖V8引擎）
     is_intraday=True时，强制重新下载今天的数据（盘中价格在变化）
     """
+    # 先判"是否已最新"：已最新就不必登录（baostock 被拉黑时也能直接过这一步）
+    today = _get_today_str()
+    expected_latest = get_expected_latest_trading_day()
+    _meta_pre = _load_meta() or _build_meta_from_files()
+    if not is_intraday and not force_full:
+        _ds = [pd.Timestamp(v) for k, v in _meta_pre.items() if not k.startswith("__")]
+        if _ds and max(_ds) >= pd.Timestamp(expected_latest):
+            logger.info(f"本地数据已到 {max(_ds):%Y-%m-%d}（≥预期交易日），跳过下载")
+            _pending_path = RAW_DIR.parent.parent / "logs" / "em_update_pending.json"
+            if _pending_path.exists():
+                try:
+                    _items = json.loads(_pending_path.read_text(encoding="utf-8"))
+                    if _items:
+                        _codes = ",".join(x["code"] for x in _items)
+                        logger.warning(
+                            f"有 {len(_items)} 只复权基准待对齐（本次更新会自动重试，无需手工处理）：{_codes}")
+                except Exception as e:
+                    logger.warning(f"读取待重拉清单失败: {e}")
+            return {"total": len(_ds), "updated": 0, "new": 0, "failed": 0,
+                    "skipped": len(_ds), "source": "none"}
+
     # baostock登录（全局只需一次；免费服务端晚间易超时，带重试）
-    bs = _bs_login()
-    logger.info("baostock登录成功")
+    # 若被拉黑/网络长时间不通，自动切东财日线通道（core/data_loader_em.py），
+    # 该通道带重叠日对账与衔接跳变校验，字段口径与本地 parquet 完全一致。
+    try:
+        bs = _bs_login()
+        logger.info("baostock登录成功")
+    except RuntimeError as e:
+        logger.warning(f"baostock 不可用：{e}")
+        logger.warning("改走东财日线通道增量（core/data_loader_em.py）")
+        from core.data_loader_em import update_all_em
+        diag = update_all_em()
+        return {"total": diag["updated"] + diag["no_new"], "updated": diag["updated"],
+                "new": 0, "failed": diag["failed"], "skipped": diag["no_new"],
+                "source": "eastmoney"}
 
     today = _get_today_str()
     expected_latest = get_expected_latest_trading_day()
@@ -578,3 +613,60 @@ def load_hs300() -> pd.DataFrame:
         return pd.read_parquet(HS300_PATH)
     logger.info("沪深300指数数据不存在，开始下载...")
     return update_hs300()
+
+
+def repull_codes(codes: list, start_date: str = START_DATE) -> dict:
+    """用 baostock 原通道全量重拉指定股票（覆盖本地文件）
+
+    用于东财备用通道无法并入的票（前复权因子口径不一致 / 衔接跳变）。
+    """
+    bs = _bs_login()
+    meta = _load_meta()
+    stock_list = get_stock_list(refresh=False)
+    name_map = dict(zip(stock_list["code"].astype(str).str.zfill(6), stock_list["name"]))
+    stats = {"total": len(codes), "updated": 0, "new": 0, "failed": 0, "skipped": 0}
+    failed = []
+    for code in codes:
+        try:
+            status = _process_one_stock(code, name_map.get(code, ""), start_date,
+                                        _get_today_str(), True, stats, failed, meta)
+            logger.info(f"重拉 {code}: {status}")
+        except Exception as e:
+            logger.warning(f"重拉 {code} 失败: {e}")
+            stats["failed"] += 1
+            failed.append(code)
+    _save_meta(meta)
+    try:
+        bs.logout()
+    except Exception:
+        pass
+    logger.info(f"重拉完成: {stats}，失败 {failed}")
+    return stats
+
+
+if __name__ == "__main__":
+    import argparse
+    import json as _json
+
+    ap = argparse.ArgumentParser(description="baostock 维护命令")
+    ap.add_argument("--repull", help="逗号分隔的股票代码，全量重拉")
+    ap.add_argument("--repull-pending", action="store_true",
+                    help="重拉 logs/em_update_pending.json 里的票")
+    ap.add_argument("--start", default=START_DATE)
+    a = ap.parse_args()
+
+    if a.repull_pending:
+        p = Path(__file__).resolve().parent.parent / "logs" / "em_update_pending.json"
+        if not p.exists():
+            logger.info("没有待重拉清单")
+            raise SystemExit(0)
+        items = _json.loads(p.read_text(encoding="utf-8"))
+        codes = [x["code"] for x in items]
+        logger.info(f"待重拉 {len(codes)} 只: {codes}")
+        repull_codes(codes, a.start)
+        p.unlink()
+        logger.info("清单已清空")
+    elif a.repull:
+        repull_codes([c.strip().zfill(6) for c in a.repull.split(",")], a.start)
+    else:
+        ap.print_help()
